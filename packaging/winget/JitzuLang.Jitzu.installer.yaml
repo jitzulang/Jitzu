@@ -1,5 +1,5 @@
 PackageIdentifier: JitzuLang.Jitzu
-PackageVersion: 0.1.55
+PackageVersion: 0.1.56
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -7,7 +7,7 @@ NestedInstallerFiles:
     PortableCommandAlias: jz
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/jitzulang/jitzu/releases/download/v0.1.55/jitzu-0.1.55-win-x64.zip
-    InstallerSha256: 4eccaa86b78001108b039dc0a715bc88b4f30c26aa4472893ab918fe83d50717
+    InstallerUrl: https://github.com/jitzulang/jitzu/releases/download/v0.1.56/jitzu-0.1.56-win-x64.zip
+    InstallerSha256: 6bf9b75d686a3b322951e80d745b420ceda796c0748602080dea75a5cb8628ff
 ManifestType: installer
 ManifestVersion: 1.9.0
