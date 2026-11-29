@@ -41,7 +41,7 @@ public class FindCommand(CommandContext context) : CommandBase(context)
                 : options.FixedStrings ? Regex.Escape(options.Pattern) : options.Pattern;
             var matcher = new Regex(expression, RegexOptions.CultureInvariant |
                 (ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None), TimeSpan.FromSeconds(1));
-            var excludes = options.Excludes.Select(pattern => IgnoreRule.Create("", pattern)).ToArray();
+            var excludes = options.Excludes.Select(IgnoreRule.Create).ToArray();
             var roots = options.Paths.Select(searchPath => (Input: searchPath, Full: ExpandPath(searchPath))).ToArray();
             foreach (var root in roots)
                 if (!Directory.Exists(root.Full))
@@ -177,7 +177,7 @@ public class FindCommand(CommandContext context) : CommandBase(context)
 
     private static IEnumerable<FileSystemInfo> EnumerateEntries(string root, Options options, IgnoreRule[] excludes)
     {
-        var rules = new List<IgnoreRule>();
+        var ignoreFiles = new List<IgnoreFile>();
         var ancestors = new Stack<string>();
         for (var parent = Directory.GetParent(root); parent is not null; parent = parent.Parent)
             ancestors.Push(parent.FullName);
@@ -186,20 +186,17 @@ public class FindCommand(CommandContext context) : CommandBase(context)
             foreach (var ancestor in ancestors)
             {
                 inRepository |= IsRepository(ancestor);
-                LoadRules(ancestor, inRepository, rules);
+                ignoreFiles = WithIgnoreFiles(ignoreFiles, ancestor, inRepository);
             }
 
-        var pending = new Stack<(string Path, int Depth, List<IgnoreRule> Rules, bool InRepository)>();
-        pending.Push((root, 0, rules, inRepository));
+        var pending = new Stack<(string Path, int Depth, List<IgnoreFile> IgnoreFiles, bool InRepository)>();
+        pending.Push((root, 0, ignoreFiles, inRepository));
         while (pending.TryPop(out var directory))
         {
             if (directory.Depth >= options.MaxDepth) continue;
-            var currentRules = new List<IgnoreRule>(directory.Rules);
             var repository = directory.InRepository || IsRepository(directory.Path);
-            if (!options.NoIgnore) LoadRules(directory.Path, repository, currentRules);
-            // fd-specific and generic ignore files take precedence over Git rules,
-            // even when a Git rule comes from a more deeply nested directory.
-            currentRules = currentRules.OrderBy(rule => rule.Priority).ToList();
+            var currentFiles = options.NoIgnore ? directory.IgnoreFiles
+                : WithIgnoreFiles(directory.IgnoreFiles, directory.Path, repository);
 
             FileSystemInfo[] entries;
             try { entries = new DirectoryInfo(directory.Path).GetFileSystemInfos(); }
@@ -211,64 +208,118 @@ public class FindCommand(CommandContext context) : CommandBase(context)
                 var isDirectory = entry.Attributes.HasFlag(FileAttributes.Directory);
                 if (!options.Hidden && (entry.Name.StartsWith('.') || entry.Attributes.HasFlag(FileAttributes.Hidden)))
                     continue;
-                if (excludes.Any(rule => rule.Matches(Normalize(Path.GetRelativePath(root, entry.FullName)), isDirectory)))
-                    continue;
-                var ignored = false;
-                foreach (var rule in currentRules)
-                    if (rule.Matches(Normalize(Path.GetRelativePath(rule.Root, entry.FullName)), isDirectory))
-                        ignored = !rule.Negated;
-                if (ignored) continue;
+                if (IsExcluded(excludes, root, entry, isDirectory)) continue;
+                if (IsIgnored(currentFiles, entry, isDirectory)) continue;
 
                 yield return entry;
-                // Directory links can point outside the root or form cycles; do not follow them.
                 if (isDirectory && !entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                    pending.Push((entry.FullName, directory.Depth + 1, currentRules, repository));
+                    pending.Push((entry.FullName, directory.Depth + 1, currentFiles, repository));
             }
         }
+    }
+
+    private static bool IsExcluded(IgnoreRule[] excludes, string root, FileSystemInfo entry, bool isDirectory)
+    {
+        if (excludes.Length == 0) return false;
+        var relative = new Lazy<string>(() => Normalize(Path.GetRelativePath(root, entry.FullName)));
+        return excludes.Any(rule => rule.Matches(entry.Name, relative, isDirectory));
+    }
+
+    private static bool IsIgnored(List<IgnoreFile> ignoreFiles, FileSystemInfo entry, bool isDirectory)
+    {
+        for (var i = ignoreFiles.Count - 1; i >= 0; i--)
+            if (ignoreFiles[i].Decide(entry, isDirectory) is { } ignored)
+                return ignored;
+        return false;
     }
 
     private static bool IsRepository(string path) =>
         Directory.Exists(Path.Combine(path, ".git")) || File.Exists(Path.Combine(path, ".git"));
 
-    private static void LoadRules(string directory, bool inRepository, List<IgnoreRule> rules)
+    private static List<IgnoreFile> WithIgnoreFiles(List<IgnoreFile> inherited, string directory, bool inRepository)
+    {
+        var loaded = LoadIgnoreFiles(directory, inRepository).ToList();
+        if (loaded.Count == 0) return inherited;
+        return inherited.Concat(loaded).OrderBy(file => file.Priority).ToList();
+    }
+
+    private static IEnumerable<IgnoreFile> LoadIgnoreFiles(string directory, bool inRepository)
     {
         foreach (var (name, priority) in new[] { (".git/info/exclude", 0), (".gitignore", 1), (".ignore", 2), (".fdignore", 3) })
         {
             if (name == ".gitignore" && !inRepository) continue;
-            try
-            {
-                var file = Path.Combine(directory, name);
-                if (!File.Exists(file)) continue;
-                foreach (var line in File.ReadLines(file))
-                {
-                    var pattern = line.TrimEnd();
-                    if (pattern.Length == 0 || pattern.StartsWith('#')) continue;
-                    rules.Add(IgnoreRule.Create(directory, pattern, priority));
-                }
-            }
-            catch (UnauthorizedAccessException) { }
-            catch (IOException) { }
+            var rules = ReadRules(Path.Combine(directory, name));
+            if (rules.Length > 0) yield return new IgnoreFile(directory, rules, priority);
         }
+    }
+
+    private static IgnoreRule[] ReadRules(string file)
+    {
+        try
+        {
+            if (!File.Exists(file)) return [];
+            return File.ReadLines(file)
+                .Select(line => line.TrimEnd())
+                .Where(pattern => pattern.Length > 0 && !pattern.StartsWith('#'))
+                .Select(IgnoreRule.Create)
+                .ToArray();
+        }
+        catch (UnauthorizedAccessException) { return []; }
+        catch (IOException) { return []; }
     }
 
     private static string Normalize(string path) => path.Replace(Path.DirectorySeparatorChar, '/');
 
-    private sealed record IgnoreRule(string Root, Regex Pattern, bool DirectoryOnly, bool Negated, int Priority)
+    private sealed class IgnoreFile(string root, IgnoreRule[] rules, int priority)
     {
-        public static IgnoreRule Create(string root, string pattern, int priority = 0)
+        private readonly string _prefix = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
+        private readonly HashSet<string> _literalNames = rules.Where(rule => rule.LiteralName is not null)
+            .Select(rule => rule.LiteralName!).ToHashSet(StringComparer.Ordinal);
+        private readonly Regex? _anyNameGlob = Combine(rules.Where(rule => rule is { MatchesName: true, LiteralName: null }));
+        private readonly Regex? _anyPathGlob = Combine(rules.Where(rule => !rule.MatchesName));
+
+        public int Priority => priority;
+
+        public bool? Decide(FileSystemInfo entry, bool isDirectory)
+        {
+            var relative = new Lazy<string>(() => Normalize(entry.FullName[_prefix.Length..]));
+            if (!_literalNames.Contains(entry.Name) && _anyNameGlob?.IsMatch(entry.Name) != true &&
+                _anyPathGlob?.IsMatch(relative.Value) != true)
+                return null;
+            for (var i = rules.Length - 1; i >= 0; i--)
+                if (rules[i].Matches(entry.Name, relative, isDirectory))
+                    return !rules[i].Negated;
+            return null;
+        }
+
+        private static Regex? Combine(IEnumerable<IgnoreRule> source)
+        {
+            var patterns = source.Select(rule => $"(?:{rule.Pattern})").ToArray();
+            return patterns.Length == 0 ? null
+                : new Regex(string.Join('|', patterns), RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        }
+    }
+
+    private sealed record IgnoreRule(Regex Pattern, string? LiteralName, bool MatchesName, bool DirectoryOnly, bool Negated)
+    {
+        private static readonly char[] GlobCharacters = ['*', '?', '[', '{', '\\'];
+
+        public static IgnoreRule Create(string pattern)
         {
             var negated = pattern.StartsWith('!');
             if (negated) pattern = pattern[1..];
             var directoryOnly = pattern.EndsWith('/');
             pattern = pattern.TrimEnd('/');
-            var anchored = pattern.StartsWith('/') || pattern.Contains('/');
+            var matchesName = !pattern.Contains('/');
             pattern = pattern.TrimStart('/');
-            return new IgnoreRule(root, new Regex(GlobToRegex(pattern, anchored), RegexOptions.CultureInvariant,
-                TimeSpan.FromSeconds(1)), directoryOnly, negated, priority);
+            var literalName = matchesName && pattern.IndexOfAny(GlobCharacters) < 0 ? pattern : null;
+            return new IgnoreRule(new Regex(GlobToRegex(pattern, anchored: true), RegexOptions.CultureInvariant,
+                TimeSpan.FromSeconds(1)), literalName, matchesName, directoryOnly, negated);
         }
 
-        public bool Matches(string relative, bool isDirectory) =>
-            (!DirectoryOnly || isDirectory) && Pattern.IsMatch(relative);
+        public bool Matches(string name, Lazy<string> relative, bool isDirectory) =>
+            (!DirectoryOnly || isDirectory) && (LiteralName is not null ? LiteralName == name
+                : Pattern.IsMatch(MatchesName ? name : relative.Value));
     }
 
     private static string GlobToRegex(string glob, bool anchored)
